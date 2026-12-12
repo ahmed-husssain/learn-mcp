@@ -114,7 +114,10 @@ function createServer(env: Env, tenant: TenantContext): McpServer {
     {
       description: "Admin-only: update your company's currency or maxOrderItems.",
       inputSchema: z.object({
-        currency: z.string().trim().min(3).max(3).optional(),
+        currency: z
+          .enum(["PKR", "USD", "EUR", "GBP", "AED", "SAR"])
+          .optional()
+          .describe("ISO currency code (PKR, USD, EUR, GBP, AED, or SAR)."),
         maxOrderItems: z.number().int().min(1).max(100).optional(),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
