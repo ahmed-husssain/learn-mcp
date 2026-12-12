@@ -109,10 +109,11 @@ export function renderConsentPage(query: string): string {
         body: JSON.stringify({ accept, oauth_query: oauthQuery }),
       });
       const data = await res.json().catch(() => ({}));
-      if (data.redirectURI) {
-        window.location.href = data.redirectURI;
+      const target = data.url || data.redirectURI;
+      if (target) {
+        window.location.href = target;
       } else {
-        document.getElementById("msg").textContent = data.message || "Could not complete consent.";
+        document.getElementById("msg").textContent = data.message || data.error_description || "Could not complete consent.";
       }
     }
     document.getElementById("approve").addEventListener("click", () => decide(true));
