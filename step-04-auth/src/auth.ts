@@ -30,6 +30,7 @@ export function createAuth(env: Env, requestOrigin: string) {
         consentPage: "/consent",
         resource: `${baseURL}/mcp`,
         allowDynamicClientRegistration: true,
+        allowUnauthenticatedClientRegistration: true,
       }),
     ],
   });
