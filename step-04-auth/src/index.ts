@@ -1,6 +1,9 @@
+import { z } from "zod";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
-import { z } from "zod";
+import { requireMcpAuth } from "@better-auth/mcp";
+import { createAuth } from "./auth.js";
+import { renderConsentPage, renderLoginPage } from "./login-page.js";
 
 const NoteCategory = z.enum([
   "call",
@@ -21,14 +24,26 @@ const NoteSchema = z.object({
 
 type Note = z.infer<typeof NoteSchema>;
 
-const NOTE_KEY_PREFIX = "note:";
-
-function noteKey(id: string): string {
-  return `${NOTE_KEY_PREFIX}${id}`;
+interface TenantContext {
+  userId: string;
+  orgId: string;
+  role: string;
 }
 
-async function listAllNotes(env: Env): Promise<Note[]> {
-  const listed = await env.NOTES.list({ prefix: NOTE_KEY_PREFIX });
+function tenantPrefix(tenant: TenantContext): string {
+  return `org:${tenant.orgId}:user:${tenant.userId}:note:`;
+}
+
+function noteKey(tenant: TenantContext, id: string): string {
+  return `${tenantPrefix(tenant)}${id}`;
+}
+
+async function listTenantNotes(
+  env: Env,
+  tenant: TenantContext,
+): Promise<Note[]> {
+  const prefix = tenantPrefix(tenant);
+  const listed = await env.NOTES.list({ prefix });
   const rawValues = await Promise.all(
     listed.keys.map((k) => env.NOTES.get<Note>(k.name, "json")),
   );
@@ -38,44 +53,61 @@ async function listAllNotes(env: Env): Promise<Note[]> {
 }
 
 /**
- * Builds a fresh stateless McpServer instance per request, exposing:
- * - Tools (model-controlled): list_notes, get_note, create_note, delete_note
- * - Resources (app/user-controlled): note://{id}
- * - Prompts (user-controlled): summarize_notes
+ * Resolves the user's active company (tenant) and role from D1.
+ * On first sign-in, automatically creates a personal company with role "admin".
  */
-function createServer(env: Env): McpServer {
+async function resolveTenantContext(
+  env: Env,
+  userId: string,
+): Promise<TenantContext> {
+  const existing = await env.DB.prepare(
+    "SELECT organizationId, role FROM member WHERE userId = ? LIMIT 1",
+  )
+    .bind(userId)
+    .first<{ organizationId: string; role: string }>();
+
+  if (existing) {
+    return {
+      userId,
+      orgId: existing.organizationId,
+      role: existing.role,
+    };
+  }
+
+  // First sign-in: provision a personal company so every user belongs to a tenant.
+  const orgId = crypto.randomUUID();
+  const memberId = crypto.randomUUID();
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT INTO organization (id, name, slug, createdAt) VALUES (?, ?, ?, ?)",
+    ).bind(orgId, "Personal Workspace", `ws-${orgId.slice(0, 8)}`, now),
+    env.DB.prepare(
+      "INSERT INTO member (id, organizationId, userId, role, createdAt) VALUES (?, ?, ?, ?, ?)",
+    ).bind(memberId, orgId, userId, "admin", now),
+  ]);
+
+  return { userId, orgId, role: "admin" };
+}
+
+/**
+ * Builds a fresh stateless McpServer scoped to the authenticated user's tenant.
+ */
+function createServer(env: Env, tenant: TenantContext): McpServer {
   const server = new McpServer({
-    name: "learn-mcp-step-03",
+    name: "learn-mcp-step-04",
     version: "0.1.0",
   });
-
-  // --- Tools (model-controlled) ---
 
   server.registerTool(
     "list_notes",
     {
       description:
-        "List account notes for Stockroom sales reps. Optionally filter by customer account name or category. Use this first when you need to find a note ID before calling get_note or delete_note.",
+        "List your company's account notes. Optionally filter by customer account name or category.",
       inputSchema: z.object({
-        account: z
-          .string()
-          .trim()
-          .min(1)
-          .max(100)
-          .optional()
-          .describe(
-            "Optional case-insensitive substring filter for customer account name (e.g. 'Karachi Foods').",
-          ),
-        category: NoteCategory.optional().describe(
-          "Optional category filter: call, follow_up, pricing, issue, or general.",
-        ),
-        limit: z
-          .number()
-          .int()
-          .min(1)
-          .max(50)
-          .default(20)
-          .describe("Maximum number of notes to return (1-50, default 20)."),
+        account: z.string().trim().min(1).max(100).optional(),
+        category: NoteCategory.optional(),
+        limit: z.number().int().min(1).max(50).default(20),
       }),
       outputSchema: z.object({
         count: z.number(),
@@ -88,8 +120,7 @@ function createServer(env: Env): McpServer {
       },
     },
     async ({ account, category, limit }) => {
-      let notes = await listAllNotes(env);
-
+      let notes = await listTenantNotes(env, tenant);
       if (account) {
         const needle = account.toLowerCase();
         notes = notes.filter((n) => n.account.toLowerCase().includes(needle));
@@ -97,17 +128,14 @@ function createServer(env: Env): McpServer {
       if (category) {
         notes = notes.filter((n) => n.category === category);
       }
-
       const sliced = notes.slice(0, limit);
-
       const summary =
         sliced.length === 0
           ? "No matching account notes found."
           : `Found ${sliced.length} note(s):\n` +
             sliced
               .map(
-                (n) =>
-                  `- [${n.id}] (${n.category}) ${n.account}: ${n.title}`,
+                (n) => `- [${n.id}] (${n.category}) ${n.account}: ${n.title}`,
               )
               .join("\n");
 
@@ -122,17 +150,11 @@ function createServer(env: Env): McpServer {
     "get_note",
     {
       description:
-        "Retrieve the full details of a single account note by its exact note ID. If you do not know the ID, call list_notes first.",
+        "Retrieve a single account note by its exact ID (scoped to your company and user).",
       inputSchema: z.object({
-        id: z
-          .string()
-          .trim()
-          .min(1, "Note ID is required")
-          .describe("The exact note ID returned by list_notes or create_note."),
+        id: z.string().trim().min(1, "Note ID is required"),
       }),
-      outputSchema: z.object({
-        note: NoteSchema,
-      }),
+      outputSchema: z.object({ note: NoteSchema }),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -140,19 +162,18 @@ function createServer(env: Env): McpServer {
       },
     },
     async ({ id }) => {
-      const note = await env.NOTES.get<Note>(noteKey(id), "json");
+      const note = await env.NOTES.get<Note>(noteKey(tenant, id), "json");
       if (!note) {
         return {
           isError: true,
           content: [
             {
               type: "text",
-              text: `Note "${id}" was not found. Call list_notes to see available note IDs, or check that the ID was copied without extra characters.`,
+              text: `Note "${id}" was not found in your workspace. Call list_notes to see available note IDs.`,
             },
           ],
         };
       }
-
       return {
         content: [
           {
@@ -169,29 +190,12 @@ function createServer(env: Env): McpServer {
     "create_note",
     {
       description:
-        "Create and save a new sales account note in Stockroom's shared KV store. Use this when a sales rep wants to record a call, follow-up, pricing request, or issue for a customer account.",
+        "Create and save a new sales account note in your company's isolated KV namespace.",
       inputSchema: z.object({
-        account: z
-          .string()
-          .trim()
-          .min(1, "Account name is required")
-          .max(100)
-          .describe("Customer company name, e.g. 'Karachi Foods'."),
-        title: z
-          .string()
-          .trim()
-          .min(1, "Title is required")
-          .max(120)
-          .describe("Short one-line summary of the note."),
-        body: z
-          .string()
-          .trim()
-          .min(1, "Note body is required")
-          .max(2000)
-          .describe("Detailed note content (max 2000 characters)."),
-        category: NoteCategory.default("general").describe(
-          "Category of the note: call, follow_up, pricing, issue, or general.",
-        ),
+        account: z.string().trim().min(1).max(100),
+        title: z.string().trim().min(1).max(120),
+        body: z.string().trim().min(1).max(2000),
+        category: NoteCategory.default("general"),
       }),
       outputSchema: z.object({
         created: z.boolean(),
@@ -212,15 +216,7 @@ function createServer(env: Env): McpServer {
         category,
         createdAt: new Date().toISOString(),
       };
-
-      await env.NOTES.put(noteKey(note.id), JSON.stringify(note));
-
-      // Notify connected clients that the resource list changed (no-op if no stream is open).
-      try {
-        await server.sendResourceListChanged();
-      } catch {
-        // Stateless HTTP requests without an active subscription stream ignore this.
-      }
+      await env.NOTES.put(noteKey(tenant, note.id), JSON.stringify(note));
 
       return {
         content: [
@@ -238,13 +234,9 @@ function createServer(env: Env): McpServer {
     "delete_note",
     {
       description:
-        "Permanently delete an account note by its exact ID. Only call this when the user explicitly asks to delete a specific note. Call list_notes first if you need to confirm the ID.",
+        "Permanently delete an account note by ID (scoped to your company and user).",
       inputSchema: z.object({
-        id: z
-          .string()
-          .trim()
-          .min(1, "Note ID is required")
-          .describe("The exact ID of the note to delete."),
+        id: z.string().trim().min(1, "Note ID is required"),
       }),
       outputSchema: z.object({
         deleted: z.boolean(),
@@ -257,27 +249,19 @@ function createServer(env: Env): McpServer {
       },
     },
     async ({ id }) => {
-      const existing = await env.NOTES.get<Note>(noteKey(id), "json");
+      const existing = await env.NOTES.get<Note>(noteKey(tenant, id), "json");
       if (!existing) {
         return {
           isError: true,
           content: [
             {
               type: "text",
-              text: `Cannot delete note "${id}" because it does not exist. Call list_notes first to verify the exact note ID.`,
+              text: `Cannot delete note "${id}" because it does not exist in your workspace. Call list_notes first.`,
             },
           ],
         };
       }
-
-      await env.NOTES.delete(noteKey(id));
-
-      try {
-        await server.sendResourceListChanged();
-      } catch {
-        // Stateless HTTP requests without an active subscription stream ignore this.
-      }
-
+      await env.NOTES.delete(noteKey(tenant, id));
       return {
         content: [
           {
@@ -290,13 +274,72 @@ function createServer(env: Env): McpServer {
     },
   );
 
-  // --- Resources (app/user-controlled) ---
+  server.registerTool(
+    "list_company_members",
+    {
+      description:
+        "Admin-only tool: list all members and their roles in your company (tenant).",
+      inputSchema: z.object({}),
+      outputSchema: z.object({
+        orgId: z.string(),
+        members: z.array(
+          z.object({
+            userId: z.string(),
+            name: z.string(),
+            email: z.string(),
+            role: z.string(),
+          }),
+        ),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+      },
+    },
+    async () => {
+      if (tenant.role !== "admin" && tenant.role !== "owner") {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Forbidden: only company admins can list company members (your role is "${tenant.role}").`,
+            },
+          ],
+        };
+      }
+
+      const rows = await env.DB.prepare(
+        `SELECT m.userId as userId, u.name as name, u.email as email, m.role as role
+         FROM member m
+         JOIN user u ON u.id = m.userId
+         WHERE m.organizationId = ?`,
+      )
+        .bind(tenant.orgId)
+        .all<{ userId: string; name: string; email: string; role: string }>();
+
+      const members = rows.results ?? [];
+      const text =
+        members.length === 0
+          ? "No members found in this company."
+          : `Company (${tenant.orgId}) members:\n` +
+            members
+              .map((m) => `- ${m.name} <${m.email}> [${m.role}]`)
+              .join("\n");
+
+      return {
+        content: [{ type: "text", text }],
+        structuredContent: { orgId: tenant.orgId, members },
+      };
+    },
+  );
 
   server.registerResource(
     "account-note",
     new ResourceTemplate("note://{id}", {
       list: async () => {
-        const notes = await listAllNotes(env);
+        const notes = await listTenantNotes(env, tenant);
         return {
           resources: notes.map((n) => ({
             uri: `note://${n.id}`,
@@ -313,7 +356,7 @@ function createServer(env: Env): McpServer {
     },
     async (uri, { id }) => {
       const noteId = Array.isArray(id) ? id[0] : id;
-      const note = await env.NOTES.get<Note>(noteKey(noteId), "json");
+      const note = await env.NOTES.get<Note>(noteKey(tenant, noteId), "json");
       if (!note) {
         throw new Error(`Note not found: ${noteId}`);
       }
@@ -329,17 +372,13 @@ function createServer(env: Env): McpServer {
     },
   );
 
-  // --- Prompts (user-controlled) ---
-
   server.registerPrompt(
     "summarize_notes",
     {
       description:
-        "Summarize Stockroom sales account notes, optionally filtered by category.",
+        "Summarize your company's sales account notes, optionally filtered by category.",
       argsSchema: {
-        category: NoteCategory.optional().describe(
-          "Optional category filter: call, follow_up, pricing, issue, or general.",
-        ),
+        category: NoteCategory.optional(),
       },
     },
     async ({ category }) => {
@@ -352,7 +391,7 @@ function createServer(env: Env): McpServer {
             role: "user",
             content: {
               type: "text",
-              text: `Please summarize Stockroom's recent sales account notes. ${filterClause} Use the list_notes tool (or any attached note:// resources) to gather the notes, then group key takeaways by customer account and highlight any pending follow-ups.`,
+              text: `Please summarize my company's recent sales account notes. ${filterClause} Use list_notes to gather them and group key takeaways by customer account.`,
             },
           },
         ],
@@ -369,9 +408,48 @@ export default {
     env: Env,
     ctx: ExecutionContext,
   ): Promise<Response> {
-    const handler = createMcpHandler(() => createServer(env), {
-      route: "/mcp",
-    });
-    return handler(request, env, ctx);
+    const url = new URL(request.url);
+    const auth = createAuth(env, url.origin);
+
+    if (url.pathname === "/login") {
+      const redirectTo = url.searchParams.get("redirect") || "/";
+      return new Response(renderLoginPage(redirectTo), {
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    }
+
+    if (url.pathname === "/consent") {
+      return new Response(renderConsentPage(url.search), {
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    }
+
+    if (
+      url.pathname.startsWith("/api/auth") ||
+      url.pathname.startsWith("/.well-known/oauth")
+    ) {
+      return auth.handler(request);
+    }
+
+    if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
+      const protectedMcp = requireMcpAuth(auth, async (req, claims) => {
+        const userId = claims.sub;
+        if (!userId) {
+          return new Response(
+            JSON.stringify({ error: "Missing subject claim in access token" }),
+            { status: 401, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        const tenant = await resolveTenantContext(env, userId);
+        const handler = createMcpHandler(() => createServer(env, tenant), {
+          route: "/mcp",
+        });
+        return handler(req, env, ctx);
+      });
+
+      return protectedMcp(request);
+    }
+
+    return new Response("Not Found", { status: 404 });
   },
 };
