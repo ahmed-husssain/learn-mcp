@@ -412,7 +412,11 @@ export default {
     const auth = createAuth(env, url.origin);
 
     if (url.pathname === "/login") {
-      const redirectTo = url.searchParams.get("redirect") || "/";
+      const redirectTo =
+        url.searchParams.get("redirect") ||
+        (url.searchParams.has("client_id")
+          ? `/api/auth/oauth2/authorize${url.search}`
+          : "/");
       return new Response(renderLoginPage(redirectTo), {
         headers: { "Content-Type": "text/html; charset=utf-8" },
       });
