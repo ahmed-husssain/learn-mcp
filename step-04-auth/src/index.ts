@@ -424,9 +424,16 @@ export default {
       });
     }
 
-    if (url.pathname === "/register") {
-      const registerUrl = new URL("/api/auth/oauth2/register", url.origin);
-      return auth.handler(new Request(registerUrl, request));
+    if (
+      url.pathname === "/register" ||
+      url.pathname === "/authorize" ||
+      url.pathname === "/token"
+    ) {
+      const targetUrl = new URL(
+        `/api/auth/oauth2${url.pathname}${url.search}`,
+        url.origin,
+      );
+      return auth.handler(new Request(targetUrl, request));
     }
 
     if (
