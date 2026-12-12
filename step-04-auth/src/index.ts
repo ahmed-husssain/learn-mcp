@@ -402,6 +402,32 @@ function createServer(env: Env, tenant: TenantContext): McpServer {
   return server;
 }
 
+async function sha256Base64Url(input: string): Promise<string> {
+  const bytes = new TextEncoder().encode(input);
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  const bin = String.fromCharCode(...new Uint8Array(hash));
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function resolveOpaqueAccessTokenUserId(
+  env: Env,
+  rawToken: string,
+): Promise<string | null> {
+  const hashed = await sha256Base64Url(rawToken);
+  const now = Date.now();
+  const row = await env.DB.prepare(
+    `SELECT userId, expiresAt FROM oauthAccessToken
+     WHERE (token = ? OR token = ?) AND userId IS NOT NULL
+     LIMIT 1`,
+  )
+    .bind(rawToken, hashed)
+    .first<{ userId: string; expiresAt: number | null }>();
+
+  if (!row) return null;
+  if (row.expiresAt !== null && row.expiresAt <= now) return null;
+  return row.userId;
+}
+
 export default {
   async fetch(
     request: Request,
@@ -448,6 +474,14 @@ export default {
     }
 
     if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
+      const serveForUser = async (req: Request, userId: string) => {
+        const tenant = await resolveTenantContext(env, userId);
+        const handler = createMcpHandler(() => createServer(env, tenant), {
+          route: "/mcp",
+        });
+        return handler(req, env, ctx);
+      };
+
       const protectedMcp = requireMcpAuth(auth, async (req, claims) => {
         const userId = claims.sub;
         if (!userId) {
@@ -456,14 +490,24 @@ export default {
             { status: 401, headers: { "Content-Type": "application/json" } },
           );
         }
-        const tenant = await resolveTenantContext(env, userId);
-        const handler = createMcpHandler(() => createServer(env, tenant), {
-          route: "/mcp",
-        });
-        return handler(req, env, ctx);
+        return serveForUser(req, userId);
       });
 
-      return protectedMcp(request);
+      const res = await protectedMcp(request);
+      if (res.status === 401) {
+        const authHeader = request.headers.get("authorization") ?? "";
+        const match = authHeader.match(/^Bearer\s+(.+)$/i);
+        if (match?.[1]) {
+          const opaqueUserId = await resolveOpaqueAccessTokenUserId(
+            env,
+            match[1].trim(),
+          );
+          if (opaqueUserId) {
+            return serveForUser(request, opaqueUserId);
+          }
+        }
+      }
+      return res;
     }
 
     return new Response("Not Found", { status: 404 });
