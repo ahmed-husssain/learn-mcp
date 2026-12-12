@@ -9,5 +9,11 @@
       "database_name": "learn-mcp-step-06-auth",
       "database_id": "37c86bae-2289-4685-871d-a47dc4b40673"
     }
+  ],
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "28959b71daf84062bf89a2f53683728f"
+    }
   ]
 }
