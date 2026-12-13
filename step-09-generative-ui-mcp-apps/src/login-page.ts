@@ -41,6 +41,8 @@ export function renderLoginPage(redirectTo: string): string {
   <script>
     const redirectTo = ${safeRedirect};
     const msg = document.getElementById("msg");
+    const signInBtn = document.querySelector('button[type="submit"]');
+    const signupBtn = document.getElementById("signupBtn");
     async function submitAuth(mode) {
       msg.textContent = "";
       const email = document.getElementById("email").value.trim();
@@ -48,23 +50,36 @@ export function renderLoginPage(redirectTo: string): string {
       const name = document.getElementById("name").value.trim() || email.split("@")[0];
       const endpoint = mode === "signup" ? "/api/auth/sign-up/email" : "/api/auth/sign-in/email";
       const payload = mode === "signup" ? { name, email, password } : { email, password };
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        msg.textContent = err.message || "Authentication failed.";
-        return;
+      signInBtn.disabled = true;
+      signupBtn.disabled = true;
+      const activeBtn = mode === "signup" ? signupBtn : signInBtn;
+      const prevLabel = activeBtn.textContent;
+      activeBtn.textContent = mode === "signup" ? "Creating account..." : "Signing in...";
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          msg.textContent = err.message || "Authentication failed.";
+          return;
+        }
+        window.location.href = redirectTo;
+      } catch {
+        msg.textContent = "Network error. Please try again.";
+      } finally {
+        activeBtn.textContent = prevLabel;
+        signInBtn.disabled = false;
+        signupBtn.disabled = false;
       }
-      window.location.href = redirectTo;
     }
     document.getElementById("authForm").addEventListener("submit", (e) => {
       e.preventDefault();
       submitAuth("signin");
     });
-    document.getElementById("signupBtn").addEventListener("click", () => submitAuth("signup"));
+    signupBtn.addEventListener("click", () => submitAuth("signup"));
   </script>
 </body>
 </html>`;
@@ -102,22 +117,35 @@ export function renderConsentPage(query: string): string {
   <script>
     const params = new URLSearchParams(${safeQuery});
     const oauthQuery = params.toString();
+    const approveBtn = document.getElementById("approve");
+    const denyBtn = document.getElementById("deny");
     async function decide(accept) {
-      const res = await fetch("/api/auth/oauth2/consent", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ accept, oauth_query: oauthQuery }),
-      });
-      const data = await res.json().catch(() => ({}));
-      const target = data.url || data.redirectURI;
-      if (target) {
-        window.location.href = target;
-      } else {
-        document.getElementById("msg").textContent = data.message || data.error_description || "Could not complete consent.";
+      approveBtn.disabled = true;
+      denyBtn.disabled = true;
+      const activeBtn = accept ? approveBtn : denyBtn;
+      const prev = activeBtn.textContent;
+      activeBtn.textContent = accept ? "Authorizing..." : "Denying...";
+      try {
+        const res = await fetch("/api/auth/oauth2/consent", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ accept, oauth_query: oauthQuery }),
+        });
+        const data = await res.json().catch(() => ({}));
+        const target = data.url || data.redirectURI;
+        if (target) {
+          window.location.href = target;
+        } else {
+          document.getElementById("msg").textContent = data.message || data.error_description || "Could not complete consent.";
+        }
+      } finally {
+        activeBtn.textContent = prev;
+        approveBtn.disabled = false;
+        denyBtn.disabled = false;
       }
     }
-    document.getElementById("approve").addEventListener("click", () => decide(true));
-    document.getElementById("deny").addEventListener("click", () => decide(false));
+    approveBtn.addEventListener("click", () => decide(true));
+    denyBtn.addEventListener("click", () => decide(false));
   </script>
 </body>
 </html>`;

@@ -25,6 +25,7 @@ function wrapWidget(title: string, body: string, script: string): string {
   input,select,button{padding:7px 10px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#f8fafc;font-size:13px}
   button{background:#3b82f6;border-color:#3b82f6;font-weight:600;cursor:pointer}
   button.sec{background:#334155;border-color:#475569}
+  button:disabled{opacity:0.6;cursor:wait}
   .muted{color:#94a3b8;font-size:12px}
 </style>
 </head>
@@ -58,7 +59,10 @@ rpc("ui/initialize", {
   appInfo: { name: "stockroom-widget", version: "0.1.0" },
   appCapabilities: {},
   protocolVersion: "2026-01-26"
-}).then(() => notify("ui/notifications/initialized", {})).catch(() => {});
+}).then(() => {
+  notify("ui/notifications/initialized", {});
+  if (window.onReady) window.onReady();
+}).catch(() => {});
 ${script}
 </script>
 </body>
@@ -78,7 +82,9 @@ export const ORDERS_TABLE_HTML = wrapWidget(
      <button class="sec" id="refresh">Filter</button>
    </div>
    <div id="out" class="muted">Waiting for orders...</div>`,
-  `function render(data) {
+  `let gotInitial = false;
+   function render(data) {
+     gotInitial = true;
      const orders = data?.structuredContent?.orders || [];
      if (!orders.length) { document.getElementById("out").textContent = "No orders found."; return; }
      document.getElementById("out").innerHTML = "<table><thead><tr><th>Order</th><th>Customer</th><th>Date</th><th>Status</th><th>Total</th></tr></thead><tbody>" +
@@ -86,11 +92,18 @@ export const ORDERS_TABLE_HTML = wrapWidget(
        "</tbody></table>";
    }
    window.onToolResult = render;
-   document.getElementById("refresh").onclick = async () => {
+   async function loadOrders() {
+     const btn = document.getElementById("refresh");
      const status = document.getElementById("status").value || undefined;
-     const res = await rpc("tools/call", { name: "list_orders", arguments: status ? { status } : {} });
-     render(res);
-   };`,
+     btn.disabled = true; btn.textContent = "Loading...";
+     try {
+       const res = await rpc("tools/call", { name: "list_orders", arguments: status ? { status } : {} });
+       render(res);
+     } catch { document.getElementById("out").textContent = "Failed to load orders."; }
+     finally { btn.disabled = false; btn.textContent = "Filter"; }
+   }
+   document.getElementById("refresh").onclick = loadOrders;
+   window.onReady = () => { if (!gotInitial) loadOrders(); };`,
 );
 
 export const SALES_CHART_HTML = wrapWidget(
@@ -102,7 +115,9 @@ export const SALES_CHART_HTML = wrapWidget(
      <button class="sec" data-g="customer">By Customer</button>
    </div>
    <div id="chart" class="muted">Waiting for summary...</div>`,
-  `function render(data) {
+  `let gotInitial = false;
+   function render(data) {
+     gotInitial = true;
      const rows = data?.structuredContent?.rows || [];
      if (!rows.length) { document.getElementById("chart").textContent = "No paid sales data."; return; }
      const max = Math.max(...rows.map(r => Number(r.revenue || 0)), 1);
@@ -112,12 +127,24 @@ export const SALES_CHART_HTML = wrapWidget(
      }).join("");
    }
    window.onToolResult = render;
-   document.querySelectorAll("[data-g]").forEach(btn => {
-     btn.onclick = async () => {
-       const res = await rpc("tools/call", { name: "get_sales_summary", arguments: { groupBy: btn.dataset.g } });
+   async function loadChart(groupBy, btn) {
+     const btns = document.querySelectorAll("[data-g]");
+     btns.forEach(b => b.disabled = true);
+     const prev = btn?.textContent;
+     if (btn) btn.textContent = "Loading...";
+     try {
+       const res = await rpc("tools/call", { name: "get_sales_summary", arguments: { groupBy } });
        render(res);
-     };
-   });`,
+     } catch { document.getElementById("chart").textContent = "Failed to load summary."; }
+     finally {
+       if (btn && prev) btn.textContent = prev;
+       btns.forEach(b => b.disabled = false);
+     }
+   }
+   document.querySelectorAll("[data-g]").forEach(btn => {
+     btn.onclick = () => loadChart(btn.dataset.g, btn);
+   });
+   window.onReady = () => { if (!gotInitial) loadChart("month"); };`,
 );
 
 export const ORDER_FORM_HTML = wrapWidget(
@@ -143,14 +170,24 @@ export const ORDER_FORM_HTML = wrapWidget(
      if (txt) document.getElementById("status").textContent = txt;
    };
    document.getElementById("submit").onclick = async () => {
-     const res = await rpc("tools/call", {
-       name: "create_order",
-       arguments: {
-         customerId: document.getElementById("cust").value,
-         status: "paid",
-         items: [{ productId: document.getElementById("prod").value, quantity: Number(document.getElementById("qty").value || 1) }]
-       }
-     });
-     document.getElementById("status").textContent = res?.content?.[0]?.text || "Order submitted.";
+     const btn = document.getElementById("submit");
+     const statusEl = document.getElementById("status");
+     btn.disabled = true; btn.textContent = "Placing order...";
+     statusEl.textContent = "Submitting...";
+     try {
+       const res = await rpc("tools/call", {
+         name: "create_order",
+         arguments: {
+           customerId: document.getElementById("cust").value,
+           status: "paid",
+           items: [{ productId: document.getElementById("prod").value, quantity: Number(document.getElementById("qty").value || 1) }]
+         }
+       });
+       statusEl.textContent = res?.content?.[0]?.text || "Order submitted.";
+     } catch {
+       statusEl.textContent = "Could not place order. Try from the Apps tab or tool call.";
+     } finally {
+       btn.disabled = false; btn.textContent = "Place Order";
+     }
    };`,
 );
